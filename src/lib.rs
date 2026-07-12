@@ -84,6 +84,7 @@ pub struct Receipt {
 pub enum Error {
     Sqlx(sqlx::Error),
     DurationOutOfRange,
+    BatchSizeOutOfRange,
     ClockBeforeUnixEpoch,
 }
 
@@ -92,6 +93,7 @@ impl fmt::Display for Error {
         match self {
             Self::Sqlx(error) => write!(f, "SQLite error: {error}"),
             Self::DurationOutOfRange => f.write_str("duration does not fit in SQLite milliseconds"),
+            Self::BatchSizeOutOfRange => f.write_str("batch size does not fit in SQLite"),
             Self::ClockBeforeUnixEpoch => f.write_str("system clock is before the Unix epoch"),
         }
     }
@@ -162,24 +164,85 @@ impl LiteMq {
         Ok(result.last_insert_rowid())
     }
 
+    /// Enqueue payloads atomically with one WAL commit.
+    ///
+    /// Every message receives the same delay and enqueue timestamp. An empty
+    /// slice is a no-op. Returned IDs correspond to `payloads` in order.
+    pub async fn send_batch<S>(
+        &self,
+        queue: &str,
+        payloads: &[S],
+        delay: Duration,
+    ) -> Result<Vec<i64>>
+    where
+        S: AsRef<str>,
+    {
+        if payloads.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let now = now_ms()?;
+        let visible_at = add_duration(now, delay)?;
+        let mut transaction = self.pool.begin().await?;
+        let mut ids = Vec::with_capacity(payloads.len());
+
+        // SQLx caches this statement on the connection. Separate inserts avoid
+        // SQLite's variable limit while the transaction provides the important
+        // batching win: one WAL commit/sync.
+        for payload in payloads {
+            let result = sqlx::query(
+                "INSERT INTO litemq_messages(queue, payload, enqueued_at, visible_at) \
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(queue)
+            .bind(payload.as_ref())
+            .bind(now)
+            .bind(visible_at)
+            .execute(&mut *transaction)
+            .await?;
+            ids.push(result.last_insert_rowid());
+        }
+
+        transaction.commit().await?;
+        Ok(ids)
+    }
+
     /// Atomically claim the oldest currently visible message.
     ///
     /// The single `UPDATE ... RETURNING` statement is the transaction boundary.
     /// Concurrent writers serialize in SQLite, then re-evaluate the subquery,
     /// so they cannot receive the same delivery generation.
     pub async fn read(&self, queue: &str, visibility_timeout: Duration) -> Result<Option<Message>> {
+        Ok(self.read_batch(queue, visibility_timeout, 1).await?.pop())
+    }
+
+    /// Atomically claim up to `max_messages` of the oldest visible messages.
+    ///
+    /// SQLite does not guarantee `RETURNING` order, so results are explicitly
+    /// sorted by message ID.
+    pub async fn read_batch(
+        &self,
+        queue: &str,
+        visibility_timeout: Duration,
+        max_messages: usize,
+    ) -> Result<Vec<Message>> {
+        if max_messages == 0 {
+            return Ok(Vec::new());
+        }
+
         let now = now_ms()?;
         let next_visible_at = add_duration(now, visibility_timeout)?;
-        let row = sqlx::query(
+        let limit = i64::try_from(max_messages).map_err(|_| Error::BatchSizeOutOfRange)?;
+        let rows = sqlx::query(
             r#"
             UPDATE litemq_messages
                SET visible_at = ?, read_count = read_count + 1
-             WHERE id = (
+             WHERE id IN (
                  SELECT id
                    FROM litemq_messages
                   WHERE queue = ? AND archived_at IS NULL AND visible_at <= ?
                   ORDER BY id
-                  LIMIT 1
+                  LIMIT ?
              )
             RETURNING id, queue, payload, enqueued_at, visible_at, read_count
             "#,
@@ -187,22 +250,44 @@ impl LiteMq {
         .bind(next_visible_at)
         .bind(queue)
         .bind(now)
-        .fetch_optional(&self.pool)
+        .bind(limit)
+        .fetch_all(&self.pool)
         .await?;
 
-        Ok(row.map(message_from_row))
+        let mut messages: Vec<_> = rows.into_iter().map(message_from_row).collect();
+        messages.sort_unstable_by_key(|message| message.id);
+        Ok(messages)
     }
 
     /// Delete a message only if the receipt still owns its current lease.
     pub async fn ack(&self, receipt: Receipt) -> Result<bool> {
-        let result = sqlx::query(
-            "DELETE FROM litemq_messages WHERE id = ? AND read_count = ? AND archived_at IS NULL",
-        )
-        .bind(receipt.message_id)
-        .bind(receipt.read_count)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() == 1)
+        Ok(self.ack_batch(&[receipt]).await? == 1)
+    }
+
+    /// Acknowledge receipts atomically with one WAL commit.
+    ///
+    /// The count can be smaller than the input when receipts are stale or
+    /// duplicated.
+    pub async fn ack_batch(&self, receipts: &[Receipt]) -> Result<usize> {
+        if receipts.is_empty() {
+            return Ok(0);
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        let mut acknowledged = 0;
+        for receipt in receipts {
+            let result = sqlx::query(
+                "DELETE FROM litemq_messages \
+                 WHERE id = ? AND read_count = ? AND archived_at IS NULL",
+            )
+            .bind(receipt.message_id)
+            .bind(receipt.read_count)
+            .execute(&mut *transaction)
+            .await?;
+            acknowledged += result.rows_affected() as usize;
+        }
+        transaction.commit().await?;
+        Ok(acknowledged)
     }
 
     /// Release a currently leased message after a new visibility timeout.
@@ -210,31 +295,66 @@ impl LiteMq {
     /// Pass [`Duration::ZERO`] for an immediate retry, or compute a delay in
     /// userland to implement policies such as exponential backoff.
     pub async fn nack(&self, receipt: Receipt, visibility_timeout: Duration) -> Result<bool> {
+        Ok(self.nack_batch(&[receipt], visibility_timeout).await? == 1)
+    }
+
+    /// Release receipts after a shared visibility timeout with one WAL commit.
+    pub async fn nack_batch(
+        &self,
+        receipts: &[Receipt],
+        visibility_timeout: Duration,
+    ) -> Result<usize> {
+        if receipts.is_empty() {
+            return Ok(0);
+        }
+
         let visible_at = add_duration(now_ms()?, visibility_timeout)?;
-        let result = sqlx::query(
-            "UPDATE litemq_messages SET visible_at = ? \
-             WHERE id = ? AND read_count = ? AND archived_at IS NULL",
-        )
-        .bind(visible_at)
-        .bind(receipt.message_id)
-        .bind(receipt.read_count)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() == 1)
+        let mut transaction = self.pool.begin().await?;
+        let mut released = 0;
+        for receipt in receipts {
+            let result = sqlx::query(
+                "UPDATE litemq_messages SET visible_at = ? \
+                 WHERE id = ? AND read_count = ? AND archived_at IS NULL",
+            )
+            .bind(visible_at)
+            .bind(receipt.message_id)
+            .bind(receipt.read_count)
+            .execute(&mut *transaction)
+            .await?;
+            released += result.rows_affected() as usize;
+        }
+        transaction.commit().await?;
+        Ok(released)
     }
 
     /// Retain a message for inspection while removing it from delivery.
     pub async fn archive(&self, receipt: Receipt) -> Result<bool> {
-        let result = sqlx::query(
-            "UPDATE litemq_messages SET archived_at = ? \
-             WHERE id = ? AND read_count = ? AND archived_at IS NULL",
-        )
-        .bind(now_ms()?)
-        .bind(receipt.message_id)
-        .bind(receipt.read_count)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() == 1)
+        Ok(self.archive_batch(&[receipt]).await? == 1)
+    }
+
+    /// Archive receipts atomically with one WAL commit.
+    pub async fn archive_batch(&self, receipts: &[Receipt]) -> Result<usize> {
+        if receipts.is_empty() {
+            return Ok(0);
+        }
+
+        let archived_at = now_ms()?;
+        let mut transaction = self.pool.begin().await?;
+        let mut archived = 0;
+        for receipt in receipts {
+            let result = sqlx::query(
+                "UPDATE litemq_messages SET archived_at = ? \
+                 WHERE id = ? AND read_count = ? AND archived_at IS NULL",
+            )
+            .bind(archived_at)
+            .bind(receipt.message_id)
+            .bind(receipt.read_count)
+            .execute(&mut *transaction)
+            .await?;
+            archived += result.rows_affected() as usize;
+        }
+        transaction.commit().await?;
+        Ok(archived)
     }
 
     /// Number of visible, delayed/leased, and archived rows for a queue.
@@ -395,6 +515,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_send_read_and_ack_preserve_order() {
+        let (_dir, mq) = queue().await;
+        let ids = mq
+            .send_batch("jobs", &["a", "b", "c", "d"], Duration::ZERO)
+            .await
+            .unwrap();
+
+        let messages = mq
+            .read_batch("jobs", Duration::from_secs(30), 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.id)
+                .collect::<Vec<_>>(),
+            ids[..3]
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.payload.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+
+        let receipts: Vec<_> = messages.iter().map(Message::receipt).collect();
+        assert_eq!(mq.ack_batch(&receipts).await.unwrap(), 3);
+
+        let remaining = mq
+            .read_batch("jobs", Duration::from_secs(30), 10)
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, ids[3]);
+    }
+
+    #[tokio::test]
+    async fn batch_nack_and_archive_apply_to_current_receipts() {
+        let (_dir, mq) = queue().await;
+        mq.send_batch("jobs", &["a", "b", "c", "d"], Duration::ZERO)
+            .await
+            .unwrap();
+        let messages = mq
+            .read_batch("jobs", Duration::from_secs(30), 4)
+            .await
+            .unwrap();
+        let receipts: Vec<_> = messages.iter().map(Message::receipt).collect();
+
+        assert_eq!(
+            mq.nack_batch(&receipts[..2], Duration::from_secs(60))
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(mq.archive_batch(&receipts[2..]).await.unwrap(), 2);
+        assert_eq!(
+            mq.metrics("jobs").await.unwrap(),
+            Metrics {
+                visible: 0,
+                hidden: 2,
+                archived: 2
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_batches_are_noops() {
+        let (_dir, mq) = queue().await;
+        let payloads: [&str; 0] = [];
+        assert!(
+            mq.send_batch("jobs", &payloads, Duration::ZERO)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            mq.read_batch("jobs", Duration::ZERO, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(mq.ack_batch(&[]).await.unwrap(), 0);
+        assert_eq!(mq.nack_batch(&[], Duration::ZERO).await.unwrap(), 0);
+        assert_eq!(mq.archive_batch(&[]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn delayed_and_archived_messages_are_not_delivered() {
         let (_dir, mq) = queue().await;
         mq.send("jobs", "later", Duration::from_secs(60))
@@ -422,11 +630,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_consumers_claim_each_message_once() {
         let (_dir, mq) = queue().await;
-        for n in 0..40 {
-            mq.send("jobs", &n.to_string(), Duration::ZERO)
-                .await
-                .unwrap();
-        }
+        let payloads: Vec<_> = (0..40).map(|n| n.to_string()).collect();
+        mq.send_batch("jobs", &payloads, Duration::ZERO)
+            .await
+            .unwrap();
 
         let claimed = Arc::new(Mutex::new(Vec::new()));
         let mut tasks = Vec::new();
@@ -434,9 +641,20 @@ mod tests {
             let mq = mq.clone();
             let claimed = claimed.clone();
             tasks.push(tokio::spawn(async move {
-                while let Some(message) = mq.read("jobs", Duration::from_secs(60)).await.unwrap() {
-                    claimed.lock().await.push(message.id);
-                    assert!(mq.ack(message.receipt()).await.unwrap());
+                loop {
+                    let messages = mq
+                        .read_batch("jobs", Duration::from_secs(60), 4)
+                        .await
+                        .unwrap();
+                    if messages.is_empty() {
+                        break;
+                    }
+                    claimed
+                        .lock()
+                        .await
+                        .extend(messages.iter().map(|message| message.id));
+                    let receipts: Vec<_> = messages.iter().map(Message::receipt).collect();
+                    assert_eq!(mq.ack_batch(&receipts).await.unwrap(), messages.len());
                 }
             }));
         }

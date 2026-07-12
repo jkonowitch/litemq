@@ -67,7 +67,9 @@ worker's delivery.
   periodically export and delete them.
 - A broker process could add long polling via an in-process `Notify`, while
   cross-process producers would still require polling or a side-channel.
-- Batch send/read/ack should use short explicit transactions and respect
-  SQLite's parameter limit.
+- Batch sends and receipt mutations use short transactions, amortizing WAL
+  commits without hitting SQLite's parameter limit. Batch reads claim all rows
+  in one `UPDATE ... RETURNING`; callers should keep batches modest so the sole
+  writer remains available to other consumers and producers.
 - Production hardening should add schema versioning, retention/purge APIs,
   queue-name limits, payload limits, and WAL checkpoint observability.
