@@ -205,13 +205,17 @@ impl LiteMq {
         Ok(result.rows_affected() == 1)
     }
 
-    /// Make a currently leased message immediately visible again.
-    pub async fn nack(&self, receipt: Receipt) -> Result<bool> {
+    /// Release a currently leased message after a new visibility timeout.
+    ///
+    /// Pass [`Duration::ZERO`] for an immediate retry, or compute a delay in
+    /// userland to implement policies such as exponential backoff.
+    pub async fn nack(&self, receipt: Receipt, visibility_timeout: Duration) -> Result<bool> {
+        let visible_at = add_duration(now_ms()?, visibility_timeout)?;
         let result = sqlx::query(
             "UPDATE litemq_messages SET visible_at = ? \
              WHERE id = ? AND read_count = ? AND archived_at IS NULL",
         )
-        .bind(now_ms()?)
+        .bind(visible_at)
         .bind(receipt.message_id)
         .bind(receipt.read_count)
         .execute(&self.pool)
@@ -361,6 +365,33 @@ mod tests {
         assert_eq!(second.read_count, 2);
         assert!(!mq.ack(first.receipt()).await.unwrap());
         assert!(mq.ack(second.receipt()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn nack_sets_a_new_visibility_timeout() {
+        let (_dir, mq) = queue().await;
+        mq.send("jobs", "retry me", Duration::ZERO).await.unwrap();
+
+        let message = mq
+            .read("jobs", Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            mq.nack(message.receipt(), Duration::from_secs(60))
+                .await
+                .unwrap()
+        );
+
+        assert!(mq.read("jobs", Duration::ZERO).await.unwrap().is_none());
+        assert_eq!(
+            mq.metrics("jobs").await.unwrap(),
+            Metrics {
+                visible: 0,
+                hidden: 1,
+                archived: 0
+            }
+        );
     }
 
     #[tokio::test]

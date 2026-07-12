@@ -59,6 +59,8 @@ worker's delivery.
 ## Semantics and next experiments
 
 - Delivery is at-least-once; handlers must be idempotent.
+- `nack` accepts a new visibility timeout, leaving retry and exponential
+  backoff policy in userland. A zero timeout makes the retry immediate.
 - Ordering is oldest *visible* message first, not strict FIFO across delays.
 - Archiving currently leaves rows in the main table behind a partial index.
   High-volume deployments should move archived rows to a separate table or
