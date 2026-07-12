@@ -1,14 +1,420 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! A small, WAL-backed, SQS-like message queue for SQLite.
+//!
+//! Delivery is at-least-once. Reading a message leases it for a visibility
+//! timeout; failure to acknowledge it makes it eligible for delivery again.
+
+use std::{
+    fmt,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use sqlx::{
+    Row, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS litemq_messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    queue       TEXT NOT NULL,
+    payload     TEXT NOT NULL,
+    enqueued_at INTEGER NOT NULL,
+    visible_at  INTEGER NOT NULL,
+    read_count  INTEGER NOT NULL DEFAULT 0 CHECK (read_count >= 0),
+    archived_at INTEGER
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS litemq_visible
+    ON litemq_messages(queue, visible_at, id)
+    WHERE archived_at IS NULL;
+"#;
+
+/// Connection and durability settings for a queue database.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Maximum number of SQLite connections. SQLite still permits one writer.
+    pub max_connections: u32,
+    /// How long SQLite waits for the WAL writer lock instead of returning busy.
+    pub busy_timeout: Duration,
+    /// `NORMAL` is the usual WAL tradeoff: durable across process crashes, but
+    /// the most recent transaction may be lost on an OS/power failure.
+    pub synchronous: SqliteSynchronous,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            max_connections: 8,
+            busy_timeout: Duration::from_secs(5),
+            synchronous: SqliteSynchronous::Normal,
+        }
+    }
+}
+
+/// A message and the receipt for its current lease.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Message {
+    pub id: i64,
+    pub queue: String,
+    pub payload: String,
+    pub enqueued_at_ms: i64,
+    pub visible_at_ms: i64,
+    pub read_count: i64,
+}
+
+impl Message {
+    /// The lease generation used to reject stale acknowledgements.
+    pub fn receipt(&self) -> Receipt {
+        Receipt {
+            message_id: self.id,
+            read_count: self.read_count,
+        }
+    }
+}
+
+/// Identifies one particular delivery attempt, not just a message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    pub message_id: i64,
+    pub read_count: i64,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Sqlx(sqlx::Error),
+    DurationOutOfRange,
+    ClockBeforeUnixEpoch,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlx(error) => write!(f, "SQLite error: {error}"),
+            Self::DurationOutOfRange => f.write_str("duration does not fit in SQLite milliseconds"),
+            Self::ClockBeforeUnixEpoch => f.write_str("system clock is before the Unix epoch"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sqlx(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(value: sqlx::Error) -> Self {
+        Self::Sqlx(value)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// A cloneable handle to a SQLite-backed queue database.
+#[derive(Clone, Debug)]
+pub struct LiteMq {
+    pool: SqlitePool,
+}
+
+impl LiteMq {
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_config(path, Config::default()).await
+    }
+
+    pub async fn open_with_config(path: impl AsRef<Path>, config: Config) -> Result<Self> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(config.synchronous)
+            .busy_timeout(config.busy_timeout)
+            .foreign_keys(true);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(config.max_connections)
+            .connect_with(options)
+            .await?;
+
+        // WAL mode is persistent for a database file. Running schema setup as
+        // one batch also makes two racing initializers safe and idempotent.
+        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    /// Enqueue a payload, optionally delaying its first delivery.
+    pub async fn send(&self, queue: &str, payload: &str, delay: Duration) -> Result<i64> {
+        let now = now_ms()?;
+        let visible_at = add_duration(now, delay)?;
+        let result = sqlx::query(
+            "INSERT INTO litemq_messages(queue, payload, enqueued_at, visible_at) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(queue)
+        .bind(payload)
+        .bind(now)
+        .bind(visible_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.last_insert_rowid())
+    }
+
+    /// Atomically claim the oldest currently visible message.
+    ///
+    /// The single `UPDATE ... RETURNING` statement is the transaction boundary.
+    /// Concurrent writers serialize in SQLite, then re-evaluate the subquery,
+    /// so they cannot receive the same delivery generation.
+    pub async fn read(&self, queue: &str, visibility_timeout: Duration) -> Result<Option<Message>> {
+        let now = now_ms()?;
+        let next_visible_at = add_duration(now, visibility_timeout)?;
+        let row = sqlx::query(
+            r#"
+            UPDATE litemq_messages
+               SET visible_at = ?, read_count = read_count + 1
+             WHERE id = (
+                 SELECT id
+                   FROM litemq_messages
+                  WHERE queue = ? AND archived_at IS NULL AND visible_at <= ?
+                  ORDER BY id
+                  LIMIT 1
+             )
+            RETURNING id, queue, payload, enqueued_at, visible_at, read_count
+            "#,
+        )
+        .bind(next_visible_at)
+        .bind(queue)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(message_from_row))
+    }
+
+    /// Delete a message only if the receipt still owns its current lease.
+    pub async fn ack(&self, receipt: Receipt) -> Result<bool> {
+        let result = sqlx::query(
+            "DELETE FROM litemq_messages WHERE id = ? AND read_count = ? AND archived_at IS NULL",
+        )
+        .bind(receipt.message_id)
+        .bind(receipt.read_count)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Make a currently leased message immediately visible again.
+    pub async fn nack(&self, receipt: Receipt) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE litemq_messages SET visible_at = ? \
+             WHERE id = ? AND read_count = ? AND archived_at IS NULL",
+        )
+        .bind(now_ms()?)
+        .bind(receipt.message_id)
+        .bind(receipt.read_count)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Retain a message for inspection while removing it from delivery.
+    pub async fn archive(&self, receipt: Receipt) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE litemq_messages SET archived_at = ? \
+             WHERE id = ? AND read_count = ? AND archived_at IS NULL",
+        )
+        .bind(now_ms()?)
+        .bind(receipt.message_id)
+        .bind(receipt.read_count)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Number of visible, delayed/leased, and archived rows for a queue.
+    pub async fn metrics(&self, queue: &str) -> Result<Metrics> {
+        let now = now_ms()?;
+        let row = sqlx::query(
+            r#"
+            SELECT
+                count(*) FILTER (WHERE archived_at IS NULL AND visible_at <= ?) AS visible,
+                count(*) FILTER (WHERE archived_at IS NULL AND visible_at > ?) AS hidden,
+                count(*) FILTER (WHERE archived_at IS NOT NULL) AS archived
+              FROM litemq_messages
+             WHERE queue = ?
+            "#,
+        )
+        .bind(now)
+        .bind(now)
+        .bind(queue)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Metrics {
+            visible: row.get("visible"),
+            hidden: row.get("hidden"),
+            archived: row.get("archived"),
+        })
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Metrics {
+    pub visible: i64,
+    pub hidden: i64,
+    pub archived: i64,
+}
+
+fn message_from_row(row: sqlx::sqlite::SqliteRow) -> Message {
+    Message {
+        id: row.get("id"),
+        queue: row.get("queue"),
+        payload: row.get("payload"),
+        enqueued_at_ms: row.get("enqueued_at"),
+        visible_at_ms: row.get("visible_at"),
+        read_count: row.get("read_count"),
+    }
+}
+
+fn now_ms() -> Result<i64> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::ClockBeforeUnixEpoch)?
+        .as_millis();
+    i64::try_from(millis).map_err(|_| Error::DurationOutOfRange)
+}
+
+fn add_duration(timestamp_ms: i64, duration: Duration) -> Result<i64> {
+    let millis = i64::try_from(duration.as_millis()).map_err(|_| Error::DurationOutOfRange)?;
+    timestamp_ms
+        .checked_add(millis)
+        .ok_or(Error::DurationOutOfRange)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashSet, sync::Arc};
+
+    use tempfile::TempDir;
+    use tokio::sync::Mutex;
+
     use super::*;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+    async fn queue() -> (TempDir, LiteMq) {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = LiteMq::open(dir.path().join("queue.db")).await.unwrap();
+        (dir, queue)
+    }
+
+    #[tokio::test]
+    async fn enables_wal_mode() {
+        let (_dir, mq) = queue().await;
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(mq.pool())
+            .await
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
+    #[tokio::test]
+    async fn send_read_and_ack() {
+        let (_dir, mq) = queue().await;
+        let id = mq
+            .send("jobs", r#"{"task":"email"}"#, Duration::ZERO)
+            .await
+            .unwrap();
+
+        let message = mq
+            .read("jobs", Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.id, id);
+        assert_eq!(message.read_count, 1);
+        assert!(
+            mq.read("jobs", Duration::from_secs(30))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(mq.ack(message.receipt()).await.unwrap());
+        assert_eq!(mq.metrics("jobs").await.unwrap().visible, 0);
+    }
+
+    #[tokio::test]
+    async fn stale_receipt_cannot_ack_a_new_delivery() {
+        let (_dir, mq) = queue().await;
+        mq.send("jobs", "payload", Duration::ZERO).await.unwrap();
+
+        let first = mq.read("jobs", Duration::ZERO).await.unwrap().unwrap();
+        let second = mq
+            .read("jobs", Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id, second.id);
+        assert_eq!(second.read_count, 2);
+        assert!(!mq.ack(first.receipt()).await.unwrap());
+        assert!(mq.ack(second.receipt()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn delayed_and_archived_messages_are_not_delivered() {
+        let (_dir, mq) = queue().await;
+        mq.send("jobs", "later", Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert!(mq.read("jobs", Duration::ZERO).await.unwrap().is_none());
+
+        mq.send("jobs", "now", Duration::ZERO).await.unwrap();
+        let message = mq
+            .read("jobs", Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(mq.archive(message.receipt()).await.unwrap());
+        assert_eq!(
+            mq.metrics("jobs").await.unwrap(),
+            Metrics {
+                visible: 0,
+                hidden: 1,
+                archived: 1
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_consumers_claim_each_message_once() {
+        let (_dir, mq) = queue().await;
+        for n in 0..40 {
+            mq.send("jobs", &n.to_string(), Duration::ZERO)
+                .await
+                .unwrap();
+        }
+
+        let claimed = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let mq = mq.clone();
+            let claimed = claimed.clone();
+            tasks.push(tokio::spawn(async move {
+                while let Some(message) = mq.read("jobs", Duration::from_secs(60)).await.unwrap() {
+                    claimed.lock().await.push(message.id);
+                    assert!(mq.ack(message.receipt()).await.unwrap());
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        let claimed = claimed.lock().await;
+        assert_eq!(claimed.len(), 40);
+        assert_eq!(claimed.iter().copied().collect::<HashSet<_>>().len(), 40);
     }
 }
