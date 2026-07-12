@@ -17,7 +17,7 @@ SET visible_at = ?, read_count = read_count + 1
 WHERE id = (
   SELECT id FROM litemq_messages
   WHERE queue = ? AND archived_at IS NULL AND visible_at <= ?
-  ORDER BY id LIMIT 1
+  ORDER BY visible_at, id LIMIT 1
 )
 RETURNING *;
 ```
@@ -49,7 +49,11 @@ continue while a writer commits, but SQLite still serializes writers. A busy
 timeout absorbs short writer contention; short, single-statement queue
 operations keep that contention bounded. `synchronous=NORMAL` is the default
 and can be changed to `FULL` when surviving power loss matters more than write
-latency.
+latency. Automatic checkpoint cadence is configurable, and callers can request
+a passive checkpoint to observe WAL progress without waiting on readers.
+The default pool has four connections: enough for read-only overlap without
+encouraging excessive writer contention. Writer-heavy users should scale batch
+size before increasing the pool.
 
 `UPDATE ... RETURNING` makes claiming atomic without a read-then-write race.
 Every claim increments `read_count`; `(message_id, read_count)` is the receipt.
@@ -61,15 +65,31 @@ worker's delivery.
 - Delivery is at-least-once; handlers must be idempotent.
 - `nack` accepts a new visibility timeout, leaving retry and exponential
   backoff policy in userland. A zero timeout makes the retry immediate.
-- Ordering is oldest *visible* message first, not strict FIFO across delays.
-- Archiving currently leaves rows in the main table behind a partial index.
-  High-volume deployments should move archived rows to a separate table or
-  periodically export and delete them.
+- Ordering is earliest scheduled *visible* message first, with `id` breaking
+  ties. This matches the `(queue, visible_at, id)` active index exactly and
+  avoids sorting the visible backlog during every claim. It is not strict FIFO
+  across delays or retries.
+- Archived rows have a small partial queue index, so metrics never scan
+  unrelated queues.
+- Archiving leaves rows in the main table but removes them from the active
+  indexes. High-volume deployments should periodically export and delete them;
+  `storage_metrics` reports allocated and reusable pages.
 - A broker process could add long polling via an in-process `Notify`, while
   cross-process producers would still require polling or a side-channel.
-- Batch sends and receipt mutations use short transactions, amortizing WAL
-  commits without hitting SQLite's parameter limit. Batch reads claim all rows
-  in one `UPDATE ... RETURNING`; callers should keep batches modest so the sole
-  writer remains available to other consumers and producers.
-- Production hardening should add schema versioning, retention/purge APIs,
-  queue-name limits, payload limits, and WAL checkpoint observability.
+- Batch sends and receipt mutations use set-based statements inside one short
+  transaction. Internally they are chunked below SQLite's portable parameter
+  limit. `Config::max_batch_size` bounds every public batch operation so one
+  caller cannot monopolize the sole writer; 100-1,000 is the useful range for
+  small payloads in the included benchmark.
+- `metrics` uses three indexable scalar counts rather than aggregating over the
+  full table. This keeps a cold queue cheap even when other queues are large.
+- The schema records version 1 through SQLite's `user_version`. Further
+  hardening should add explicit migrations, retention/purge APIs, queue-name
+  limits, and payload limits.
+
+## Performance smoke test
+
+Run `cargo run --release --example benchmark` to measure single and batched
+sends, batch-size scaling, and metrics selectivity on the current machine. The
+numbers are intentionally informational rather than assertions: filesystem,
+SQLite build, durability mode, and payload size all materially affect them.
