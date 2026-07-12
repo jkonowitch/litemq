@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use litemq::{LiteMq, Message};
+use litemq::{LiteMq, Message, SendPayload};
 
 fn rate(count: usize, elapsed: Duration) -> f64 {
     count as f64 / elapsed.as_secs_f64()
@@ -21,7 +21,7 @@ async fn fill(mq: &LiteMq, queue: &str, count: usize) {
 }
 
 async fn fill_with_delay(mq: &LiteMq, queue: &str, count: usize, delay: Duration) {
-    let payloads = vec!["x"; 1_000];
+    let payloads = vec![SendPayload::new("x"); 1_000];
     for chunk in (0..count).step_by(payloads.len()) {
         let length = (count - chunk).min(payloads.len());
         mq.send_batch(queue, &payloads[..length], delay)
@@ -79,7 +79,9 @@ async fn main() {
     let (_dir, mq) = queue().await;
     let start = Instant::now();
     for _ in 0..1_000 {
-        mq.send("jobs", "x", Duration::ZERO).await.unwrap();
+        mq.send("jobs", SendPayload::new("x"), Duration::ZERO)
+            .await
+            .unwrap();
     }
     let elapsed = start.elapsed();
     println!(
@@ -88,7 +90,7 @@ async fn main() {
     );
 
     let (_dir, mq) = queue().await;
-    let payloads = vec!["x"; 1_000];
+    let payloads = vec![SendPayload::new("x"); 1_000];
     let start = Instant::now();
     for _ in 0..10 {
         mq.send_batch("jobs", &payloads, Duration::ZERO)
@@ -102,7 +104,8 @@ async fn main() {
     );
 
     let (_dir, mq) = queue().await;
-    let payloads = vec!["x".repeat(1_024); 1_000];
+    let bodies = vec!["x".repeat(1_024); 1_000];
+    let payloads: Vec<_> = bodies.iter().map(|body| SendPayload::new(body)).collect();
     let start = Instant::now();
     mq.send_batch("jobs", &payloads, Duration::ZERO)
         .await
@@ -112,6 +115,36 @@ async fn main() {
         "send 1 KiB  : 1000 in {elapsed:?} ({:.0} msg/s, {:.1} MiB/s)",
         rate(1_000, elapsed),
         1_000.0 / elapsed.as_secs_f64() / 1_024.0
+    );
+
+    let (_dir, mq) = queue().await;
+    let keys: Vec<_> = (0..10_000).map(|index| format!("key-{index}")).collect();
+    let payloads: Vec<_> = keys
+        .iter()
+        .map(|key| SendPayload::idempotent("x", key))
+        .collect();
+    let start = Instant::now();
+    for payloads in payloads.chunks(1_000) {
+        mq.send_batch("jobs", payloads, Duration::ZERO)
+            .await
+            .unwrap();
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "send keyed : 10000 in {elapsed:?} ({:.0} msg/s)",
+        rate(10_000, elapsed)
+    );
+
+    let start = Instant::now();
+    for payloads in payloads.chunks(1_000) {
+        mq.send_batch("jobs", payloads, Duration::ZERO)
+            .await
+            .unwrap();
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "keyed no-op: 10000 in {elapsed:?} ({:.0} msg/s)",
+        rate(10_000, elapsed)
     );
 
     for batch_size in [1, 10, 100, 1_000] {

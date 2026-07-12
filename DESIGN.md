@@ -30,7 +30,7 @@ SQLite writer lock and B-tree.
 
 This gives each queue its own indexes and makes dropping/purging one queue very
 cheap. It also creates runtime DDL coordination, unbounded schema objects, and
-more migration work. Crucially, it does **not** provide parallel writers:
+more schema-management work. Crucially, it does **not** provide parallel writers:
 SQLite still has one writer per database file. It is mainly attractive when
 queues have very different retention policies.
 
@@ -63,6 +63,12 @@ worker's delivery.
 ## Semantics and next experiments
 
 - Delivery is at-least-once; handlers must be idempotent.
+- Sends may carry an idempotency key scoped to their logical queue. The first
+  accepted send records its message ID for `Config::idempotency_window` (24
+  hours by default); duplicates are no-ops that return that original ID. The
+  window does not slide on duplicates, acknowledged messages remain suppressed
+  until it expires, and an expired key may enqueue a new message. Expired
+  ledger entries are removed by subsequent keyed sends.
 - `nack` accepts a new visibility timeout, leaving retry and exponential
   backoff policy in userland. A zero timeout makes the retry immediate.
 - Ordering is earliest scheduled *visible* message first, with `id` breaking
@@ -83,9 +89,8 @@ worker's delivery.
   small payloads in the included benchmark.
 - `metrics` uses three indexable scalar counts rather than aggregating over the
   full table. This keeps a cold queue cheap even when other queues are large.
-- The schema records version 1 through SQLite's `user_version`. Further
-  hardening should add explicit migrations, retention/purge APIs, queue-name
-  limits, and payload limits.
+- Further hardening should add retention/purge APIs, queue-name limits, and
+  payload limits.
 
 ## Performance smoke test
 

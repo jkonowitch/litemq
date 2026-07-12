@@ -4,6 +4,7 @@
 //! timeout; failure to acknowledge it makes it eligible for delivery again.
 
 use std::{
+    collections::{HashMap, HashSet},
     fmt,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -18,6 +19,8 @@ use sqlx::{
 // portable across both bundled and system SQLite builds.
 const MAX_SQL_VARIABLES: usize = 999;
 const SEND_CHUNK_SIZE: usize = MAX_SQL_VARIABLES / 4;
+const IDEMPOTENCY_INSERT_CHUNK_SIZE: usize = MAX_SQL_VARIABLES / 3;
+const IDEMPOTENCY_LOOKUP_CHUNK_SIZE: usize = MAX_SQL_VARIABLES - 1;
 const RECEIPT_CHUNK_SIZE: usize = MAX_SQL_VARIABLES / 2;
 
 const SCHEMA: &str = r#"
@@ -39,7 +42,16 @@ CREATE INDEX IF NOT EXISTS litemq_archived
     ON litemq_messages(queue)
     WHERE archived_at IS NOT NULL;
 
-PRAGMA user_version = 1;
+CREATE TABLE IF NOT EXISTS litemq_idempotency (
+    queue           TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    message_id      INTEGER,
+    expires_at      INTEGER NOT NULL,
+    PRIMARY KEY (queue, idempotency_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS litemq_idempotency_expiry
+    ON litemq_idempotency(expires_at);
 "#;
 
 /// Connection and durability settings for a queue database.
@@ -58,6 +70,8 @@ pub struct Config {
     /// Ask SQLite to checkpoint the WAL after approximately this many pages.
     /// Set to zero to disable automatic checkpoints.
     pub wal_autocheckpoint_pages: u32,
+    /// How long a supplied idempotency key suppresses another enqueue.
+    pub idempotency_window: Duration,
 }
 
 impl Default for Config {
@@ -68,6 +82,30 @@ impl Default for Config {
             busy_timeout: Duration::from_secs(5),
             synchronous: SqliteSynchronous::Normal,
             wal_autocheckpoint_pages: 1_000,
+            idempotency_window: Duration::from_secs(24 * 60 * 60),
+        }
+    }
+}
+
+/// A payload to enqueue, optionally deduplicated within the configured window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SendPayload<'a> {
+    pub payload: &'a str,
+    pub idempotency_key: Option<&'a str>,
+}
+
+impl<'a> SendPayload<'a> {
+    pub const fn new(payload: &'a str) -> Self {
+        Self {
+            payload,
+            idempotency_key: None,
+        }
+    }
+
+    pub const fn idempotent(payload: &'a str, idempotency_key: &'a str) -> Self {
+        Self {
+            payload,
+            idempotency_key: Some(idempotency_key),
         }
     }
 }
@@ -106,6 +144,7 @@ pub enum Error {
     DurationOutOfRange,
     BatchTooLarge { requested: usize, maximum: usize },
     InvalidConfig(&'static str),
+    IncompleteIdempotencyEntry,
     ClockBeforeUnixEpoch,
 }
 
@@ -118,6 +157,9 @@ impl fmt::Display for Error {
                 write!(f, "batch contains {requested} items; maximum is {maximum}")
             }
             Self::InvalidConfig(message) => write!(f, "invalid configuration: {message}"),
+            Self::IncompleteIdempotencyEntry => {
+                f.write_str("idempotency ledger contains an incomplete entry")
+            }
             Self::ClockBeforeUnixEpoch => f.write_str("system clock is before the Unix epoch"),
         }
     }
@@ -145,6 +187,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct LiteMq {
     pool: SqlitePool,
     max_batch_size: usize,
+    idempotency_window_ms: i64,
 }
 
 impl LiteMq {
@@ -165,6 +208,15 @@ impl LiteMq {
         }
         if i64::try_from(config.max_batch_size).is_err() {
             return Err(Error::InvalidConfig("max_batch_size must fit in SQLite"));
+        }
+        let idempotency_window_ms =
+            i64::try_from(config.idempotency_window.as_millis()).map_err(|_| {
+                Error::InvalidConfig("idempotency_window must fit in SQLite milliseconds")
+            })?;
+        if idempotency_window_ms == 0 {
+            return Err(Error::InvalidConfig(
+                "idempotency_window must be greater than zero",
+            ));
         }
 
         let options = SqliteConnectOptions::new()
@@ -190,56 +242,198 @@ impl LiteMq {
         Ok(Self {
             pool,
             max_batch_size: config.max_batch_size,
+            idempotency_window_ms,
         })
     }
 
-    /// Enqueue a payload, optionally delaying its first delivery.
-    pub async fn send(&self, queue: &str, payload: &str, delay: Duration) -> Result<i64> {
+    /// Enqueue a payload, optionally delaying and deduplicating it.
+    ///
+    /// An unexpired duplicate is a no-op that returns the original message ID.
+    pub async fn send(
+        &self,
+        queue: &str,
+        message: SendPayload<'_>,
+        delay: Duration,
+    ) -> Result<i64> {
         let now = now_ms()?;
         let visible_at = add_duration(now, delay)?;
+        let Some(key) = message.idempotency_key else {
+            return insert_message(&self.pool, queue, message.payload, now, visible_at).await;
+        };
+
+        let expires_at = now
+            .checked_add(self.idempotency_window_ms)
+            .ok_or(Error::DurationOutOfRange)?;
+        let mut transaction = self.pool.begin().await?;
+        purge_expired_idempotency(&mut transaction, now).await?;
+        let claimed = sqlx::query(
+            "INSERT INTO litemq_idempotency(queue, idempotency_key, message_id, expires_at) \
+             VALUES (?, ?, NULL, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(queue)
+        .bind(key)
+        .bind(expires_at)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected()
+            == 1;
+
+        if !claimed {
+            let id = sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT message_id FROM litemq_idempotency \
+                 WHERE queue = ? AND idempotency_key = ?",
+            )
+            .bind(queue)
+            .bind(key)
+            .fetch_one(&mut *transaction)
+            .await?
+            .ok_or(Error::IncompleteIdempotencyEntry)?;
+            transaction.commit().await?;
+            return Ok(id);
+        }
+
         let result = sqlx::query(
             "INSERT INTO litemq_messages(queue, payload, enqueued_at, visible_at) \
              VALUES (?, ?, ?, ?)",
         )
         .bind(queue)
-        .bind(payload)
+        .bind(message.payload)
         .bind(now)
         .bind(visible_at)
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await?;
-        Ok(result.last_insert_rowid())
+        let id = result.last_insert_rowid();
+        sqlx::query(
+            "UPDATE litemq_idempotency SET message_id = ? \
+             WHERE queue = ? AND idempotency_key = ?",
+        )
+        .bind(id)
+        .bind(queue)
+        .bind(key)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(id)
     }
 
     /// Enqueue payloads atomically with one WAL commit.
     ///
     /// Every message receives the same delay and enqueue timestamp. An empty
-    /// slice is a no-op. Returned IDs correspond to `payloads` in order.
-    pub async fn send_batch<S>(
+    /// slice is a no-op. Returned IDs correspond to `messages` in order.
+    pub async fn send_batch(
         &self,
         queue: &str,
-        payloads: &[S],
+        messages: &[SendPayload<'_>],
         delay: Duration,
-    ) -> Result<Vec<i64>>
-    where
-        S: AsRef<str>,
-    {
-        if payloads.is_empty() {
+    ) -> Result<Vec<i64>> {
+        if messages.is_empty() {
             return Ok(Vec::new());
         }
-        self.ensure_batch_size(payloads.len())?;
+        self.ensure_batch_size(messages.len())?;
 
         let now = now_ms()?;
         let visible_at = add_duration(now, delay)?;
-        let mut transaction = self.pool.begin().await?;
-        let mut ids = Vec::with_capacity(payloads.len());
+        if messages
+            .iter()
+            .all(|message| message.idempotency_key.is_none())
+        {
+            let mut transaction = self.pool.begin().await?;
+            let mut ids = Vec::with_capacity(messages.len());
+            for messages in messages.chunks(SEND_CHUNK_SIZE) {
+                let mut query = QueryBuilder::<Sqlite>::new(
+                    "INSERT INTO litemq_messages(queue, payload, enqueued_at, visible_at) ",
+                );
+                query.push_values(messages, |mut row, message| {
+                    row.push_bind(queue)
+                        .push_bind(message.payload)
+                        .push_bind(now)
+                        .push_bind(visible_at);
+                });
+                query.push(" RETURNING id");
+                let mut chunk_ids = query
+                    .build_query_scalar::<i64>()
+                    .fetch_all(&mut *transaction)
+                    .await?;
+                chunk_ids.sort_unstable();
+                ids.extend(chunk_ids);
+            }
+            transaction.commit().await?;
+            return Ok(ids);
+        }
 
-        for payloads in payloads.chunks(SEND_CHUNK_SIZE) {
+        let expires_at = now
+            .checked_add(self.idempotency_window_ms)
+            .ok_or(Error::DurationOutOfRange)?;
+        let mut transaction = self.pool.begin().await?;
+        let mut ids = vec![0; messages.len()];
+
+        let mut unique_keys = Vec::new();
+        let mut seen_keys = HashSet::new();
+        for message in messages {
+            if let Some(key) = message.idempotency_key
+                && seen_keys.insert(key)
+            {
+                unique_keys.push(key);
+            }
+        }
+
+        let mut claimed_keys = HashSet::new();
+        let mut key_ids = HashMap::new();
+        if !unique_keys.is_empty() {
+            purge_expired_idempotency(&mut transaction, now).await?;
+            for keys in unique_keys.chunks(IDEMPOTENCY_INSERT_CHUNK_SIZE) {
+                let mut query = QueryBuilder::<Sqlite>::new(
+                    "INSERT INTO litemq_idempotency(queue, idempotency_key, expires_at) ",
+                );
+                query.push_values(keys, |mut row, key| {
+                    row.push_bind(queue).push_bind(*key).push_bind(expires_at);
+                });
+                query.push(" ON CONFLICT DO NOTHING RETURNING idempotency_key");
+                claimed_keys.extend(
+                    query
+                        .build_query_scalar::<String>()
+                        .fetch_all(&mut *transaction)
+                        .await?,
+                );
+            }
+
+            for keys in unique_keys.chunks(IDEMPOTENCY_LOOKUP_CHUNK_SIZE) {
+                let mut query = QueryBuilder::<Sqlite>::new(
+                    "SELECT idempotency_key, message_id FROM litemq_idempotency WHERE queue = ",
+                );
+                query.push_bind(queue).push(" AND idempotency_key IN (");
+                let mut separated = query.separated(", ");
+                for key in keys {
+                    separated.push_bind(*key);
+                }
+                separated.push_unseparated(")");
+                for row in query.build().fetch_all(&mut *transaction).await? {
+                    let key: String = row.get("idempotency_key");
+                    if let Some(id) = row.get::<Option<i64>, _>("message_id") {
+                        key_ids.insert(key, id);
+                    }
+                }
+            }
+        }
+
+        let mut pending_keys = HashSet::new();
+        let pending: Vec<_> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| {
+                message
+                    .idempotency_key
+                    .is_none_or(|key| claimed_keys.contains(key) && pending_keys.insert(key))
+            })
+            .collect();
+
+        for chunk in pending.chunks(SEND_CHUNK_SIZE) {
             let mut query = QueryBuilder::<Sqlite>::new(
                 "INSERT INTO litemq_messages(queue, payload, enqueued_at, visible_at) ",
             );
-            query.push_values(payloads, |mut row, payload| {
+            query.push_values(chunk, |mut row, (_, message)| {
                 row.push_bind(queue)
-                    .push_bind(payload.as_ref())
+                    .push_bind(message.payload)
                     .push_bind(now)
                     .push_bind(visible_at);
             });
@@ -252,7 +446,39 @@ impl LiteMq {
             // SQLite does not promise RETURNING order. IDs are assigned in
             // VALUES order, so sorting restores the payload-to-ID mapping.
             chunk_ids.sort_unstable();
-            ids.extend(chunk_ids);
+            for ((index, message), id) in chunk.iter().zip(chunk_ids) {
+                ids[*index] = id;
+                if let Some(key) = message.idempotency_key {
+                    key_ids.insert(key.to_owned(), id);
+                }
+            }
+        }
+
+        let claimed: Vec<_> = claimed_keys
+            .iter()
+            .map(|key| (key.as_str(), key_ids[key]))
+            .collect();
+        for entries in claimed.chunks(SEND_CHUNK_SIZE) {
+            let mut query = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO litemq_idempotency(queue, idempotency_key, message_id, expires_at) ",
+            );
+            query.push_values(entries, |mut row, (key, id)| {
+                row.push_bind(queue)
+                    .push_bind(*key)
+                    .push_bind(*id)
+                    .push_bind(expires_at);
+            });
+            query.push(
+                " ON CONFLICT(queue, idempotency_key) DO UPDATE SET \
+                 message_id = excluded.message_id, expires_at = excluded.expires_at",
+            );
+            query.build().execute(&mut *transaction).await?;
+        }
+
+        for (index, message) in messages.iter().enumerate() {
+            if let Some(key) = message.idempotency_key {
+                ids[index] = key_ids[key];
+            }
         }
 
         transaction.commit().await?;
@@ -546,6 +772,37 @@ fn message_from_row(row: sqlx::sqlite::SqliteRow) -> Message {
     }
 }
 
+async fn insert_message(
+    pool: &SqlitePool,
+    queue: &str,
+    payload: &str,
+    enqueued_at: i64,
+    visible_at: i64,
+) -> Result<i64> {
+    let result = sqlx::query(
+        "INSERT INTO litemq_messages(queue, payload, enqueued_at, visible_at) \
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(queue)
+    .bind(payload)
+    .bind(enqueued_at)
+    .bind(visible_at)
+    .execute(pool)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
+async fn purge_expired_idempotency(
+    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    now: i64,
+) -> Result<()> {
+    sqlx::query("DELETE FROM litemq_idempotency WHERE expires_at <= ?")
+        .bind(now)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
 fn now_ms() -> Result<i64> {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -604,7 +861,11 @@ mod tests {
     async fn send_read_and_ack() {
         let (_dir, mq) = queue().await;
         let id = mq
-            .send("jobs", r#"{"task":"email"}"#, Duration::ZERO)
+            .send(
+                "jobs",
+                SendPayload::new(r#"{"task":"email"}"#),
+                Duration::ZERO,
+            )
             .await
             .unwrap();
 
@@ -626,9 +887,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idempotent_send_returns_original_id_even_after_ack() {
+        let (_dir, mq) = queue().await;
+        let first = mq
+            .send(
+                "jobs",
+                SendPayload::idempotent("first payload", "request-1"),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        let duplicate = mq
+            .send(
+                "jobs",
+                SendPayload::idempotent("ignored payload", "request-1"),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert_eq!(duplicate, first);
+
+        let message = mq.read("jobs", Duration::ZERO).await.unwrap().unwrap();
+        assert_eq!(message.id, first);
+        assert_eq!(message.payload, "first payload");
+        assert!(mq.ack(message.receipt()).await.unwrap());
+
+        let after_ack = mq
+            .send(
+                "jobs",
+                SendPayload::idempotent("still ignored", "request-1"),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_ack, first);
+        assert!(mq.read("jobs", Duration::ZERO).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_idempotency_key_enqueues_again() {
+        let (_dir, mq) = queue().await;
+        let first = mq
+            .send(
+                "jobs",
+                SendPayload::idempotent("first", "request-1"),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE litemq_idempotency SET expires_at = 0")
+            .execute(mq.pool())
+            .await
+            .unwrap();
+
+        let second = mq
+            .send(
+                "jobs",
+                SendPayload::idempotent("second", "request-1"),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert_ne!(second, first);
+        assert_eq!(mq.metrics("jobs").await.unwrap().visible, 2);
+    }
+
+    #[tokio::test]
+    async fn idempotency_keys_are_scoped_to_queue() {
+        let (_dir, mq) = queue().await;
+        let first = mq
+            .send(
+                "one",
+                SendPayload::idempotent("payload", "shared-key"),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        let second = mq
+            .send(
+                "two",
+                SendPayload::idempotent("payload", "shared-key"),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn idempotent_batch_preserves_input_mapping() {
+        let (_dir, mq) = queue().await;
+        let ids = mq
+            .send_batch(
+                "jobs",
+                &[
+                    SendPayload::idempotent("a", "key-a"),
+                    SendPayload::idempotent("ignored", "key-a"),
+                    SendPayload::new("unkeyed"),
+                    SendPayload::idempotent("b", "key-b"),
+                ],
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids[0], ids[1]);
+        assert_ne!(ids[0], ids[2]);
+        assert_ne!(ids[2], ids[3]);
+        assert_eq!(mq.metrics("jobs").await.unwrap().visible, 3);
+
+        let repeated = mq
+            .send_batch(
+                "jobs",
+                &[
+                    SendPayload::idempotent("ignored", "key-b"),
+                    SendPayload::idempotent("c", "key-c"),
+                    SendPayload::idempotent("ignored again", "key-b"),
+                ],
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated[0], ids[3]);
+        assert_eq!(repeated[2], ids[3]);
+        assert!(!ids.contains(&repeated[1]));
+        assert_eq!(mq.metrics("jobs").await.unwrap().visible, 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_idempotent_sends_enqueue_once() {
+        let (_dir, mq) = queue().await;
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let mq = mq.clone();
+            tasks.push(tokio::spawn(async move {
+                mq.send(
+                    "jobs",
+                    SendPayload::idempotent("payload", "one-key"),
+                    Duration::ZERO,
+                )
+                .await
+                .unwrap()
+            }));
+        }
+
+        let mut ids = HashSet::new();
+        for task in tasks {
+            ids.insert(task.await.unwrap());
+        }
+        assert_eq!(ids.len(), 1);
+        assert_eq!(mq.metrics("jobs").await.unwrap().visible, 1);
+    }
+
+    #[tokio::test]
     async fn stale_receipt_cannot_ack_a_new_delivery() {
         let (_dir, mq) = queue().await;
-        mq.send("jobs", "payload", Duration::ZERO).await.unwrap();
+        mq.send("jobs", SendPayload::new("payload"), Duration::ZERO)
+            .await
+            .unwrap();
 
         let first = mq.read("jobs", Duration::ZERO).await.unwrap().unwrap();
         let second = mq
@@ -645,7 +1060,9 @@ mod tests {
     #[tokio::test]
     async fn nack_sets_a_new_visibility_timeout() {
         let (_dir, mq) = queue().await;
-        mq.send("jobs", "retry me", Duration::ZERO).await.unwrap();
+        mq.send("jobs", SendPayload::new("retry me"), Duration::ZERO)
+            .await
+            .unwrap();
 
         let message = mq
             .read("jobs", Duration::from_secs(30))
@@ -673,7 +1090,16 @@ mod tests {
     async fn batch_send_read_and_ack_preserve_order() {
         let (_dir, mq) = queue().await;
         let ids = mq
-            .send_batch("jobs", &["a", "b", "c", "d"], Duration::ZERO)
+            .send_batch(
+                "jobs",
+                &[
+                    SendPayload::new("a"),
+                    SendPayload::new("b"),
+                    SendPayload::new("c"),
+                    SendPayload::new("d"),
+                ],
+                Duration::ZERO,
+            )
             .await
             .unwrap();
 
@@ -711,7 +1137,15 @@ mod tests {
     async fn reads_in_scheduled_visibility_order() {
         let (_dir, mq) = queue().await;
         let ids = mq
-            .send_batch("jobs", &["later", "first", "middle"], Duration::ZERO)
+            .send_batch(
+                "jobs",
+                &[
+                    SendPayload::new("later"),
+                    SendPayload::new("first"),
+                    SendPayload::new("middle"),
+                ],
+                Duration::ZERO,
+            )
             .await
             .unwrap();
         sqlx::query(
@@ -739,8 +1173,12 @@ mod tests {
     async fn set_based_batches_cross_sqlite_variable_chunks() {
         let (_dir, mq) = queue().await;
         let payloads: Vec<_> = (0..600).map(|n| n.to_string()).collect();
+        let messages: Vec<_> = payloads
+            .iter()
+            .map(|payload| SendPayload::new(payload))
+            .collect();
         let ids = mq
-            .send_batch("jobs", &payloads, Duration::ZERO)
+            .send_batch("jobs", &messages, Duration::ZERO)
             .await
             .unwrap();
         assert!(ids.windows(2).all(|ids| ids[0] < ids[1]));
@@ -770,7 +1208,15 @@ mod tests {
         }; 3];
 
         let error = mq
-            .send_batch("jobs", &["a", "b", "c"], Duration::ZERO)
+            .send_batch(
+                "jobs",
+                &[
+                    SendPayload::new("a"),
+                    SendPayload::new("b"),
+                    SendPayload::new("c"),
+                ],
+                Duration::ZERO,
+            )
             .await
             .unwrap_err();
         assert!(matches!(
@@ -801,9 +1247,18 @@ mod tests {
     #[tokio::test]
     async fn batch_nack_and_archive_apply_to_current_receipts() {
         let (_dir, mq) = queue().await;
-        mq.send_batch("jobs", &["a", "b", "c", "d"], Duration::ZERO)
-            .await
-            .unwrap();
+        mq.send_batch(
+            "jobs",
+            &[
+                SendPayload::new("a"),
+                SendPayload::new("b"),
+                SendPayload::new("c"),
+                SendPayload::new("d"),
+            ],
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
         let messages = mq
             .read_batch("jobs", Duration::from_secs(30), 4)
             .await
@@ -830,7 +1285,7 @@ mod tests {
     #[tokio::test]
     async fn empty_batches_are_noops() {
         let (_dir, mq) = queue().await;
-        let payloads: [&str; 0] = [];
+        let payloads: [SendPayload<'_>; 0] = [];
         assert!(
             mq.send_batch("jobs", &payloads, Duration::ZERO)
                 .await
@@ -851,12 +1306,14 @@ mod tests {
     #[tokio::test]
     async fn delayed_and_archived_messages_are_not_delivered() {
         let (_dir, mq) = queue().await;
-        mq.send("jobs", "later", Duration::from_secs(60))
+        mq.send("jobs", SendPayload::new("later"), Duration::from_secs(60))
             .await
             .unwrap();
         assert!(mq.read("jobs", Duration::ZERO).await.unwrap().is_none());
 
-        mq.send("jobs", "now", Duration::ZERO).await.unwrap();
+        mq.send("jobs", SendPayload::new("now"), Duration::ZERO)
+            .await
+            .unwrap();
         let message = mq
             .read("jobs", Duration::from_secs(30))
             .await
@@ -876,15 +1333,27 @@ mod tests {
     #[tokio::test]
     async fn metrics_queries_use_state_specific_indexes() {
         let (_dir, mq) = queue().await;
-        mq.send_batch("jobs", &["visible", "archive"], Duration::ZERO)
+        mq.send_batch(
+            "jobs",
+            &[SendPayload::new("visible"), SendPayload::new("archive")],
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        mq.send("jobs", SendPayload::new("hidden"), Duration::from_secs(60))
             .await
             .unwrap();
-        mq.send("jobs", "hidden", Duration::from_secs(60))
-            .await
-            .unwrap();
-        mq.send_batch("other", &["a", "b", "c"], Duration::ZERO)
-            .await
-            .unwrap();
+        mq.send_batch(
+            "other",
+            &[
+                SendPayload::new("a"),
+                SendPayload::new("b"),
+                SendPayload::new("c"),
+            ],
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
         let archived = mq.read("jobs", Duration::ZERO).await.unwrap().unwrap();
         mq.archive(archived.receipt()).await.unwrap();
 
@@ -948,7 +1417,9 @@ mod tests {
     #[tokio::test]
     async fn reports_storage_and_wal_checkpoint_progress() {
         let (_dir, mq) = queue().await;
-        mq.send("jobs", "payload", Duration::ZERO).await.unwrap();
+        mq.send("jobs", SendPayload::new("payload"), Duration::ZERO)
+            .await
+            .unwrap();
 
         let storage = mq.storage_metrics().await.unwrap();
         assert!(storage.page_size_bytes > 0);
@@ -980,13 +1451,26 @@ mod tests {
             LiteMq::open_with_config(dir.path().join("queue.db"), config).await,
             Err(Error::InvalidConfig(_))
         ));
+
+        let config = Config {
+            idempotency_window: Duration::ZERO,
+            ..Config::default()
+        };
+        assert!(matches!(
+            LiteMq::open_with_config(dir.path().join("queue.db"), config).await,
+            Err(Error::InvalidConfig(_))
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_consumers_claim_each_message_once() {
         let (_dir, mq) = queue().await;
         let payloads: Vec<_> = (0..40).map(|n| n.to_string()).collect();
-        mq.send_batch("jobs", &payloads, Duration::ZERO)
+        let messages: Vec<_> = payloads
+            .iter()
+            .map(|payload| SendPayload::new(payload))
+            .collect();
+        mq.send_batch("jobs", &messages, Duration::ZERO)
             .await
             .unwrap();
 
